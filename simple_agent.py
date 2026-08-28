@@ -1,6 +1,8 @@
-import json
 import logging
 import os
+import threading
+import json
+from pathlib import Path
 
 from dotenv import load_dotenv
 
@@ -12,57 +14,66 @@ from database import (
     init_database,
     create_session,
     finish_session,
+
     save_game_start,
     save_game_state,
     save_history,
     save_move,
-    database_path,
+
+    save_rating_snapshot,
+    mark_game_complete,
+
     database_stats,
-    set_database
 )
 
 
 # ============================================================
-# CONFIG
+# GLOBAL CONFIG
 # ============================================================
 
-STRATEGY_VERSION = "v1"
+STRATEGY_VERSION = "v2"
 
-CONCURRENCY = 4
+# Games running simultaneously PER AGENT.
+CONCURRENCY = 12
 
-MAX_GAMES = 10
+# Completed games PER AGENT.
+MAX_GAMES = 1000
 
 
 # ============================================================
-# STRATEGY PARAMETERS
+# FOUR AGENTS
 # ============================================================
-
-PARAMS = {
-
-    "bargaining": {
-
-        "initial_keep": 0.55,
-
-        "accept_fraction": 0.40,
-
-        "deadline_concession": 0.08,
+AGENTS = [
+    {
+        "name": "Romanoff",
+        "api_env": "API_KEY",
+        "database": "romanoff.db",
     },
 
-    "negotiation": {
-
-        "seller_initial": 1.20,
-
-        "buyer_initial": 0.80,
-
-        "concession": 0.06,
+    {
+        "name": "Captain America",
+        "api_env": "API_KEY_2",
+        "database": "captain_america.db",
     },
 
-    "persuasion": {
-
-        "buy_margin": 0.0,
+    {
+        "name": "Nikolas",
+        "api_env": "API_KEY_3",
+        "database": "nikolas.db",
     },
-}
 
+    {
+        "name": "Winter Soldier",
+        "api_env": "API_KEY_4",
+        "database": "winter_soldier.db",
+    },
+
+    {
+        "name": "AGENT_SUMMERS",
+        "api_env": "API_KEY_5",
+        "database": "new_agent.db",
+    },
+]
 
 # ============================================================
 # LOGGING
@@ -70,19 +81,17 @@ PARAMS = {
 
 logging.basicConfig(
     level=logging.INFO,
-    format="%(asctime)s %(name)s %(message)s",
+    format=(
+        "%(asctime)s "
+        "%(levelname)s "
+        "%(threadName)s "
+        "%(message)s"
+    ),
 )
 
 logger = logging.getLogger(
-    "adaptive_agent"
+    "GLEE-MULTI"
 )
-
-
-# ============================================================
-# GLOBAL SESSION
-# ============================================================
-
-SESSION_ID = None
 
 
 # ============================================================
@@ -104,21 +113,24 @@ def clamp(
     )
 
 
-def get_history(state):
+def history(state):
 
     value = state.get(
         "history",
         [],
     )
 
-    if isinstance(value, list):
+    if isinstance(
+        value,
+        list,
+    ):
         return value
 
     return []
 
 
 # ============================================================
-# BARGAINING STRATEGY
+# BARGAINING
 # ============================================================
 
 def bargaining_strategy(
@@ -151,92 +163,64 @@ def bargaining_strategy(
 
     if action_type == "offer":
 
-        keep = PARAMS[
-            "bargaining"
-        ]["initial_keep"]
+        # Start slightly aggressive,
+        # then concede as the game progresses.
 
-        hist = get_history(
-            state
-        )
+        keep = 0.55
 
-        offer_count = sum(
+        previous_offers = sum(
             1
-            for item in hist
-            if isinstance(item, dict)
-            and "offer" in item
+            for item in history(state)
+            if isinstance(
+                item,
+                dict,
+            )
+            and (
+                "offer" in item
+                or "player_1_gain" in item
+            )
         )
-
-        # Gradually concede after
-        # previous offers.
 
         keep -= (
-            offer_count * 0.02
+            previous_offers * 0.015
         )
-
-        # ----------------------------------------------------
-        # DEADLINE
-        # ----------------------------------------------------
 
         if max_rounds is not None:
 
             remaining = (
                 max_rounds
-                -
-                round_number
+                - round_number
             )
 
             if remaining <= 1:
-
-                keep -= PARAMS[
-                    "bargaining"
-                ]["deadline_concession"]
+                keep -= 0.08
 
             elif remaining <= 2:
-
-                keep -= (
-                    PARAMS[
-                        "bargaining"
-                    ]["deadline_concession"]
-                    / 2
-                )
+                keep -= 0.04
 
         keep = clamp(
             keep,
-            0.35,
-            0.65,
+            0.40,
+            0.60,
         )
 
-        mine = (
-            money * keep
-        )
+        mine = money * keep
 
         theirs = (
             money - mine
         )
 
-        # ----------------------------------------------------
-        # PLAYER 1
-        # ----------------------------------------------------
-
         if current_player == "player_1":
 
             return {
                 "alice_gain": mine,
-
                 "bob_gain": theirs,
-
                 "message": "Fair split?",
             }
 
-        # ----------------------------------------------------
-        # PLAYER 2
-        # ----------------------------------------------------
-
         return {
             "alice_gain": theirs,
-
             "bob_gain": mine,
-
             "message": "Fair split?",
         }
 
@@ -261,19 +245,16 @@ def bargaining_strategy(
         ]
 
         threshold = (
-            money
-            *
-            PARAMS[
-                "bargaining"
-            ]["accept_fraction"]
+            money * 0.40
         )
 
-        # Final round:
-        # become more willing to accept.
+        # Become more willing to
+        # accept near the deadline.
 
         if (
             max_rounds is not None
-            and round_number >= max_rounds
+            and round_number
+            >= max_rounds
         ):
 
             threshold *= 0.85
@@ -292,7 +273,7 @@ def bargaining_strategy(
 
 
 # ============================================================
-# NEGOTIATION STRATEGY
+# NEGOTIATION
 # ============================================================
 
 def negotiation_strategy(
@@ -323,30 +304,20 @@ def negotiation_strategy(
         "max_rounds"
     )
 
-    params = PARAMS[
-        "negotiation"
-    ]
-
     # --------------------------------------------------------
     # OFFER
     # --------------------------------------------------------
 
     if action_type == "offer":
 
-        # ----------------------------------------------------
-        # SELLER
-        # ----------------------------------------------------
-
         if role == "seller":
 
+            # Seller starts above value
+            # and gradually concedes.
+
             multiplier = (
-                params[
-                    "seller_initial"
-                ]
-                -
-                params[
-                    "concession"
-                ]
+                1.20
+                - 0.06
                 *
                 max(
                     0,
@@ -356,8 +327,7 @@ def negotiation_strategy(
 
             price = (
                 my_value
-                *
-                multiplier
+                * multiplier
             )
 
             price = max(
@@ -365,20 +335,14 @@ def negotiation_strategy(
                 my_value,
             )
 
-        # ----------------------------------------------------
-        # BUYER
-        # ----------------------------------------------------
-
         else:
 
+            # Buyer starts below value
+            # and gradually raises offer.
+
             multiplier = (
-                params[
-                    "buyer_initial"
-                ]
-                +
-                params[
-                    "concession"
-                ]
+                0.80
+                + 0.06
                 *
                 max(
                     0,
@@ -388,8 +352,7 @@ def negotiation_strategy(
 
             price = (
                 my_value
-                *
-                multiplier
+                * multiplier
             )
 
             price = min(
@@ -399,7 +362,6 @@ def negotiation_strategy(
 
         return {
             "product_price": price,
-
             "message": "Fair offer",
         }
 
@@ -436,11 +398,10 @@ def negotiation_strategy(
                         "AcceptOffer"
                 }
 
-            # Final round
-
             if (
                 max_rounds is not None
-                and round_number >= max_rounds
+                and round_number
+                >= max_rounds
             ):
 
                 return {
@@ -448,26 +409,39 @@ def negotiation_strategy(
                         "WalkAway"
                 }
 
-            counter = (
-                price
-                +
-                my_value
-            ) / 2
+            # IMPORTANT:
+            # Use valid_actions to determine
+            # whether a counteroffer is legal.
 
-            counter = min(
-                counter,
-                my_value,
+            fields = actions.get(
+                "fields",
+                {},
             )
+
+            if "product_price" in fields:
+
+                counter = (
+                    price
+                    +
+                    my_value
+                ) / 2
+
+                counter = min(
+                    counter,
+                    my_value,
+                )
+
+                return {
+                    "decision":
+                        "RejectOffer",
+
+                    "product_price":
+                        counter,
+                }
 
             return {
                 "decision":
-                    "RejectOffer",
-
-                "product_price":
-                    counter,
-
-                "message":
-                    "I can move toward that.",
+                    "WalkAway"
             }
 
         # ----------------------------------------------------
@@ -481,11 +455,10 @@ def negotiation_strategy(
                     "AcceptOffer"
             }
 
-        # Final round
-
         if (
             max_rounds is not None
-            and round_number >= max_rounds
+            and round_number
+            >= max_rounds
         ):
 
             return {
@@ -493,33 +466,42 @@ def negotiation_strategy(
                     "WalkAway"
             }
 
-        counter = (
-            price
-            +
-            my_value
-        ) / 2
-
-        counter = max(
-            counter,
-            my_value,
+        fields = actions.get(
+            "fields",
+            {},
         )
+
+        if "product_price" in fields:
+
+            counter = (
+                price
+                +
+                my_value
+            ) / 2
+
+            counter = max(
+                counter,
+                my_value,
+            )
+
+            return {
+                "decision":
+                    "RejectOffer",
+
+                "product_price":
+                    counter,
+            }
 
         return {
             "decision":
-                "RejectOffer",
-
-            "product_price":
-                counter,
-
-            "message":
-                "I can move toward that.",
+                "WalkAway"
         }
 
     return {}
 
 
 # ============================================================
-# PERSUASION STRATEGY
+# PERSUASION
 # ============================================================
 
 def persuasion_strategy(
@@ -543,14 +525,14 @@ def persuasion_strategy(
 
             return {
                 "message":
-                    "The product is high quality "
-                    "and I strongly recommend it."
+                    "Today's unit is high quality. "
+                    "I recommend buying it."
             }
 
         return {
             "message":
-                "The product is available "
-                "at the stated price."
+                "I would pass on this unit; "
+                "the quality looks weak."
         }
 
     # --------------------------------------------------------
@@ -592,16 +574,13 @@ def persuasion_strategy(
             (1 - p) * u
         )
 
-        margin = PARAMS[
-            "persuasion"
-        ]["buy_margin"]
+        # Buy only when expected
+        # value beats price.
 
         return {
             "decision":
                 "yes"
-                if expected_value >= (
-                    price + margin
-                )
+                if expected_value > price
                 else "no"
         }
 
@@ -609,99 +588,16 @@ def persuasion_strategy(
 
 
 # ============================================================
-# MAIN STRATEGY DISPATCHER
+# DISPATCHER
 # ============================================================
 
-def strategy(game):
+def calculate_action(
+    game
+):
 
-    game_id = game.get(
-        "game_id"
-    )
-
-    family = game.get(
+    family = game[
         "game_family"
-    )
-
-    phase = game.get(
-        "phase"
-    )
-
-    # --------------------------------------------------------
-    # Console information
-    # --------------------------------------------------------
-
-    print(
-        "\n========== GAME ==========",
-        flush=True,
-    )
-
-    print(
-        "ID:",
-        game_id,
-        flush=True,
-    )
-
-    print(
-        "FAMILY:",
-        family,
-        flush=True,
-    )
-
-    print(
-        "PHASE:",
-        phase,
-        flush=True,
-    )
-
-    print(
-        "VALID ACTIONS:",
-        json.dumps(
-            game.get(
-                "valid_actions"
-            ),
-            indent=2,
-            default=str,
-        ),
-        flush=True,
-    )
-
-    print(
-        "STATE:",
-        json.dumps(
-            game.get(
-                "game_state"
-            ),
-            indent=2,
-            default=str,
-        ),
-        flush=True,
-    )
-
-    # ========================================================
-    # DATABASE
-    # ========================================================
-
-    save_game_start(
-        game,
-        SESSION_ID,
-        STRATEGY_VERSION,
-    )
-
-    save_game_state(
-        game,
-        SESSION_ID,
-        STRATEGY_VERSION,
-    )
-
-    save_history(
-        game,
-        SESSION_ID,
-        STRATEGY_VERSION,
-    )
-
-    # ========================================================
-    # STRATEGY
-    # ========================================================
+    ]
 
     actions = game[
         "valid_actions"
@@ -713,103 +609,175 @@ def strategy(game):
 
     if family == "bargaining":
 
-        action = bargaining_strategy(
+        return bargaining_strategy(
             actions,
             state,
         )
 
-    elif family == "negotiation":
+    if family == "negotiation":
 
-        action = negotiation_strategy(
+        return negotiation_strategy(
             actions,
             state,
         )
 
-    elif family == "persuasion":
+    if family == "persuasion":
 
-        action = persuasion_strategy(
+        return persuasion_strategy(
             actions,
             state,
         )
 
-    else:
-
-        raise ValueError(
-            f"Unknown game family: {family}"
-        )
-
-    # ========================================================
-    # SAVE OUR ACTION
-    # ========================================================
-
-    save_move(
-        game,
-        action,
-        SESSION_ID,
-        STRATEGY_VERSION,
+    raise ValueError(
+        f"Unknown game family: {family}"
     )
 
-    print(
-        "ACTION:",
-        json.dumps(
+
+# ============================================================
+# CREATE STRATEGY FOR ONE AGENT
+# ============================================================
+
+def make_strategy(
+    agent,
+    db_path,
+    session_id,
+):
+
+    def strategy(game):
+
+        # ----------------------------------------------------
+        # DATABASE: GAME
+        # ----------------------------------------------------
+
+        save_game_start(
+            db_path,
+            game,
+            session_id,
+            agent["name"],
+            STRATEGY_VERSION,
+        )
+
+        # ----------------------------------------------------
+        # DATABASE: STATE
+        # ----------------------------------------------------
+
+        save_game_state(
+            db_path,
+            game,
+        )
+
+        # ----------------------------------------------------
+        # DATABASE: COMPLETE HISTORY
+        # ----------------------------------------------------
+
+        save_history(
+            db_path,
+            game,
+            session_id,
+            agent["name"],
+            STRATEGY_VERSION,
+        )
+
+        # ----------------------------------------------------
+        # CALCULATE MOVE
+        # ----------------------------------------------------
+
+        action = calculate_action(
+            game
+        )
+
+        # ----------------------------------------------------
+        # DATABASE: OUR MOVE
+        # ----------------------------------------------------
+
+        save_move(
+            db_path,
+            game,
             action,
-            indent=2,
-            default=str,
-        ),
-        flush=True,
-    )
+            session_id,
+            agent["name"],
+            STRATEGY_VERSION,
+        )
 
-    return action
+        # ----------------------------------------------------
+        # DATABASE: COMPLETION
+        # ----------------------------------------------------
+
+        mark_game_complete(
+            db_path,
+            game,
+        )
+
+        logger.info(
+            "%s | %s | round=%s | action=%s",
+            agent["name"],
+            game.get(
+                "game_family"
+            ),
+            game.get(
+                "game_state",
+                {},
+            ).get(
+                "round"
+            ),
+            action,
+        )
+
+        return action
+
+    return strategy
 
 
 # ============================================================
-# MAIN
+# RUN ONE AGENT
 # ============================================================
 
-def main():
+def run_agent(
+    agent
+):
 
-    global SESSION_ID
+    name = agent[
+        "name"
+    ]
 
-    # --------------------------------------------------------
-    # DATABASE FIRST
-    # --------------------------------------------------------
+    api_env = agent[
+        "api_env"
+    ]
 
-    set_database("simple.db")
-    init_database()
-
-    init_database()
-    
-
-    print(
-        "Database:",
-        database_path(),
-    )
-
-    print(
-        "Database stats:",
-        database_stats(),
-    )
-
-    # --------------------------------------------------------
-    # API KEY
-    # --------------------------------------------------------
+    db_file = agent[
+        "database"
+    ]
 
     api_key = os.environ.get(
-        "API_KEY",
-        "",
+        api_env
     )
 
     if not api_key:
 
-        print(
-            "ERROR: API_KEY_2 is missing "
-            "from .env"
+        logger.error(
+            "%s: %s is missing",
+            name,
+            api_env,
         )
 
-        raise SystemExit(1)
+        return
+
+    db_path = (
+        Path("data")
+        /
+        db_file
+    )
 
     # --------------------------------------------------------
-    # GLEE CLIENT
+    # DATABASE
+    # --------------------------------------------------------
+
+    init_database(
+        db_path
+    )
+
+    # --------------------------------------------------------
+    # CLIENT
     # --------------------------------------------------------
 
     base_url = os.environ.get(
@@ -830,43 +798,76 @@ def main():
         )
 
     # --------------------------------------------------------
-    # STATS
+    # RATING BEFORE
     # --------------------------------------------------------
 
-    print(
-        "Agent stats:"
+    try:
+
+        rating_before = (
+            client.stats()
+        )
+
+    except Exception as exc:
+
+        logger.exception(
+            "%s: failed to get stats: %s",
+            name,
+            exc,
+        )
+
+        rating_before = {}
+
+    # --------------------------------------------------------
+    # SESSION
+    # --------------------------------------------------------
+
+    session_id = create_session(
+        db_path,
+
+        name,
+
+        STRATEGY_VERSION,
+
+        MAX_GAMES,
+
+        CONCURRENCY,
+
+        rating_before,
     )
 
-    print(
-        client.stats()
+    # Store initial rating.
+
+    save_rating_snapshot(
+        db_path,
+        session_id,
+        name,
+        rating_before,
+    )
+
+    logger.info(
+        "%s STARTING | API=%s | DB=%s",
+        name,
+        api_env,
+        db_path,
+    )
+
+    logger.info(
+        "%s BEFORE STATS: %s",
+        name,
+        json.dumps(
+            rating_before,
+            default=str,
+        ),
     )
 
     # --------------------------------------------------------
-    # CREATE SESSION
+    # STRATEGY
     # --------------------------------------------------------
 
-    SESSION_ID = create_session(
-        strategy_version=STRATEGY_VERSION,
-        games_requested=MAX_GAMES,
-        concurrency=CONCURRENCY,
-    )
-
-    print(
-        "Session:",
-        SESSION_ID,
-    )
-
-    print(
-        f"Starting strategy "
-        f"{STRATEGY_VERSION}"
-    )
-
-    print(
-        f"Concurrency: {CONCURRENCY}"
-    )
-
-    print(
-        f"Max games: {MAX_GAMES}"
+    strategy = make_strategy(
+        agent,
+        db_path,
+        session_id,
     )
 
     # --------------------------------------------------------
@@ -883,26 +884,124 @@ def main():
             max_games=MAX_GAMES,
         )
 
+    except Exception as exc:
+
+        logger.exception(
+            "%s ERROR: %s",
+            name,
+            exc,
+        )
+
     finally:
 
+        # ----------------------------------------------------
+        # RATING AFTER
+        # ----------------------------------------------------
+
+        try:
+
+            rating_after = (
+                client.stats()
+            )
+
+        except Exception as exc:
+
+            logger.exception(
+                "%s: failed to get final stats: %s",
+                name,
+                exc,
+            )
+
+            rating_after = {}
+
+        save_rating_snapshot(
+            db_path,
+            session_id,
+            name,
+            rating_after,
+        )
+
         finish_session(
-            SESSION_ID
+            db_path,
+            session_id,
+            rating_after,
         )
 
-        print(
-            "Session finished:",
-            SESSION_ID,
+        logger.info(
+            "%s AFTER STATS: %s",
+            name,
+            json.dumps(
+                rating_after,
+                default=str,
+            ),
         )
 
-        print(
-            "Final database stats:",
-            database_stats(),
+        logger.info(
+            "%s DATABASE: %s",
+            name,
+            database_stats(
+                db_path
+            ),
+        )
+
+        logger.info(
+            "%s FINISHED",
+            name,
         )
 
 
 # ============================================================
-# ENTRY POINT
+# RUN ALL FOUR
 # ============================================================
+
+def main():
+
+    threads = []
+
+    for agent in AGENTS:
+
+        thread = threading.Thread(
+            target=run_agent,
+            args=(agent,),
+            name=agent["name"],
+        )
+
+        thread.start()
+
+        threads.append(
+            thread
+        )
+
+    for thread in threads:
+
+        thread.join()
+
+    print()
+    print(
+        "=========================================="
+    )
+    print(
+        "ALL FOUR AGENTS FINISHED"
+    )
+    print(
+        "=========================================="
+    )
+
+    for agent in AGENTS:
+
+        db_path = (
+            Path("data")
+            /
+            agent["database"]
+        )
+
+        print(
+            agent["name"],
+            database_stats(
+                db_path
+            ),
+        )
+
 
 if __name__ == "__main__":
 
