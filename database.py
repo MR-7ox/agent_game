@@ -1,47 +1,40 @@
 import json
 import sqlite3
 import threading
-import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
 
-# ============================================================
-# CONFIG
-# ============================================================
 DB_DIR = Path("data")
-DB_PATH = DB_DIR / "glee_training.db"
 
+# Each thread/agent passes its own database path.
+# No global DB_PATH is used.
 
-DB_LOCK = threading.Lock()
-
-
-# ============================================================
-# HELPERS
-# ============================================================
-
-def set_database(name):
-    global DB_PATH
-
-    DB_PATH = DB_DIR / name
 
 def now():
     return datetime.now(timezone.utc).isoformat()
 
 
-def get_db():
-    DB_PATH.parent.mkdir(
+def get_db(db_path):
+    db_path = Path(db_path)
+
+    db_path.parent.mkdir(
         parents=True,
         exist_ok=True,
     )
 
-    return sqlite3.connect(
-        DB_PATH,
+    conn = sqlite3.connect(
+        db_path,
         timeout=30,
     )
 
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA foreign_keys=ON")
 
-def to_json(value):
+    return conn
+
+
+def jdump(value):
     return json.dumps(
         value,
         ensure_ascii=False,
@@ -50,133 +43,126 @@ def to_json(value):
 
 
 # ============================================================
-# INITIALIZE DATABASE
+# DATABASE INITIALIZATION
 # ============================================================
 
-def init_database():
+def init_database(db_path):
 
-    with DB_LOCK:
+    with get_db(db_path) as db:
 
-        with get_db() as conn:
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS sessions (
+                session_id TEXT PRIMARY KEY,
+                agent_name TEXT,
+                strategy_version TEXT,
+                started_at TEXT,
+                ended_at TEXT,
+                games_requested INTEGER,
+                concurrency INTEGER,
 
-            # ------------------------------------------------
-            # SESSIONS
-            # ------------------------------------------------
+                rating_before_json TEXT,
+                rating_after_json TEXT
+            )
+        """)
 
-            conn.execute("""
-                CREATE TABLE IF NOT EXISTS sessions (
-                    session_id TEXT PRIMARY KEY,
-                    strategy_version TEXT NOT NULL,
-                    started_at TEXT NOT NULL,
-                    ended_at TEXT,
-                    games_requested INTEGER,
-                    concurrency INTEGER
-                )
-            """)
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS games (
+                game_id TEXT PRIMARY KEY,
 
-            # ------------------------------------------------
-            # GAMES
-            # ------------------------------------------------
+                session_id TEXT,
+                agent_name TEXT,
+                strategy_version TEXT,
 
-            conn.execute("""
-                CREATE TABLE IF NOT EXISTS games (
-                    game_id TEXT PRIMARY KEY,
+                family TEXT,
+                your_player TEXT,
 
-                    session_id TEXT,
+                opponent_type TEXT,
+                opponent_name TEXT,
 
-                    strategy_version TEXT,
+                started_at TEXT,
+                completed_at TEXT,
 
-                    family TEXT,
+                final_outcome TEXT,
 
-                    player TEXT,
+                player_1_payoff REAL,
+                player_2_payoff REAL,
 
-                    opponent_type TEXT,
-                    opponent_name TEXT,
+                initial_state TEXT,
+                final_state TEXT,
+                final_result TEXT,
 
-                    started_at TEXT,
-                    completed_at TEXT,
+                completed INTEGER DEFAULT 0
+            )
+        """)
 
-                    final_outcome TEXT,
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS rounds (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
 
-                    player_1_payoff REAL,
-                    player_2_payoff REAL,
+                game_id TEXT NOT NULL,
+                session_id TEXT,
 
-                    initial_state TEXT,
-                    final_state TEXT,
-                    final_result TEXT,
+                agent_name TEXT,
+                strategy_version TEXT,
 
-                    completed INTEGER DEFAULT 0
-                )
-            """)
+                family TEXT,
+                round INTEGER,
 
-            # ------------------------------------------------
-            # ROUNDS
-            #
-            # Stores the COMPLETE GLEE history event as JSON.
-            # This handles different structures for:
-            #
-            # bargaining
-            # negotiation
-            # persuasion
-            # ------------------------------------------------
+                event_json TEXT,
 
-            conn.execute("""
-                CREATE TABLE IF NOT EXISTS rounds (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                created_at TEXT,
 
-                    game_id TEXT NOT NULL,
+                UNIQUE(game_id, round)
+            )
+        """)
 
-                    session_id TEXT,
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS moves (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
 
-                    strategy_version TEXT,
+                game_id TEXT NOT NULL,
+                session_id TEXT,
 
-                    family TEXT,
+                agent_name TEXT,
+                strategy_version TEXT,
 
-                    round INTEGER,
+                family TEXT,
+                phase TEXT,
+                round INTEGER,
 
-                    event_json TEXT NOT NULL,
+                current_player TEXT,
 
-                    created_at TEXT,
+                valid_actions TEXT,
+                state_json TEXT,
+                action_json TEXT,
 
-                    UNIQUE(game_id, round)
-                )
-            """)
+                created_at TEXT
+            )
+        """)
 
-            # ------------------------------------------------
-            # MOVES
-            #
-            # Stores every decision our agent makes.
-            # ------------------------------------------------
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS rating_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
 
-            conn.execute("""
-                CREATE TABLE IF NOT EXISTS moves (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT,
+                agent_name TEXT,
 
-                    game_id TEXT NOT NULL,
+                captured_at TEXT,
 
-                    session_id TEXT,
+                bargaining_rating REAL,
+                bargaining_games INTEGER,
 
-                    strategy_version TEXT,
+                negotiation_rating REAL,
+                negotiation_games INTEGER,
 
-                    family TEXT,
+                persuasion_rating REAL,
+                persuasion_games INTEGER,
 
-                    phase TEXT,
+                raw_stats_json TEXT
+            )
+        """)
 
-                    round INTEGER,
-
-                    current_player TEXT,
-
-                    valid_actions TEXT,
-
-                    state_json TEXT,
-
-                    action_json TEXT,
-
-                    created_at TEXT
-                )
-            """)
-
-            conn.commit()
+        db.commit()
 
 
 # ============================================================
@@ -184,58 +170,165 @@ def init_database():
 # ============================================================
 
 def create_session(
+    db_path,
+    agent_name,
     strategy_version,
     games_requested,
     concurrency,
+    rating_before=None,
 ):
 
-    session_id = str(uuid.uuid4())
+    import uuid
 
-    with DB_LOCK:
+    session_id = str(
+        uuid.uuid4()
+    )
 
-        with get_db() as conn:
+    with get_db(db_path) as db:
 
-            conn.execute("""
-                INSERT INTO sessions (
-                    session_id,
-                    strategy_version,
-                    started_at,
-                    games_requested,
-                    concurrency
-                )
-                VALUES (?, ?, ?, ?, ?)
-            """, (
+        db.execute("""
+            INSERT INTO sessions (
                 session_id,
+                agent_name,
                 strategy_version,
-                now(),
+                started_at,
                 games_requested,
                 concurrency,
-            ))
+                rating_before_json
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+        """, (
+            session_id,
+            agent_name,
+            strategy_version,
+            now(),
+            games_requested,
+            concurrency,
+            jdump(
+                rating_before
+            )
+            if rating_before is not None
+            else None,
+        ))
 
-            conn.commit()
+        db.commit()
 
     return session_id
 
 
-def finish_session(session_id):
+def finish_session(
+    db_path,
+    session_id,
+    rating_after=None,
+):
 
-    if not session_id:
-        return
+    with get_db(db_path) as db:
 
-    with DB_LOCK:
+        db.execute("""
+            UPDATE sessions
+            SET
+                ended_at = ?,
+                rating_after_json = ?
+            WHERE session_id = ?
+        """, (
+            now(),
 
-        with get_db() as conn:
+            jdump(
+                rating_after
+            )
+            if rating_after is not None
+            else None,
 
-            conn.execute("""
-                UPDATE sessions
-                SET ended_at = ?
-                WHERE session_id = ?
-            """, (
-                now(),
+            session_id,
+        ))
+
+        db.commit()
+
+
+# ============================================================
+# RATING HISTORY
+# ============================================================
+
+def save_rating_snapshot(
+    db_path,
+    session_id,
+    agent_name,
+    stats,
+):
+
+    scores = stats.get(
+        "scores",
+        {},
+    )
+
+    bargaining = scores.get(
+        "bargaining",
+        {},
+    )
+
+    negotiation = scores.get(
+        "negotiation",
+        {},
+    )
+
+    persuasion = scores.get(
+        "persuasion",
+        {},
+    )
+
+    with get_db(db_path) as db:
+
+        db.execute("""
+            INSERT INTO rating_history (
                 session_id,
-            ))
+                agent_name,
+                captured_at,
 
-            conn.commit()
+                bargaining_rating,
+                bargaining_games,
+
+                negotiation_rating,
+                negotiation_games,
+
+                persuasion_rating,
+                persuasion_games,
+
+                raw_stats_json
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (
+            session_id,
+            agent_name,
+            now(),
+
+            bargaining.get(
+                "rating"
+            ),
+
+            bargaining.get(
+                "games_played"
+            ),
+
+            negotiation.get(
+                "rating"
+            ),
+
+            negotiation.get(
+                "games_played"
+            ),
+
+            persuasion.get(
+                "rating"
+            ),
+
+            persuasion.get(
+                "games_played"
+            ),
+
+            jdump(stats),
+        ))
+
+        db.commit()
 
 
 # ============================================================
@@ -243,12 +336,16 @@ def finish_session(session_id):
 # ============================================================
 
 def save_game_start(
+    db_path,
     game,
     session_id,
+    agent_name,
     strategy_version,
 ):
 
-    game_id = game.get("game_id")
+    game_id = game.get(
+        "game_id"
+    )
 
     if not game_id:
         return
@@ -263,66 +360,70 @@ def save_game_start(
         {},
     ) or {}
 
-    with DB_LOCK:
+    with get_db(db_path) as db:
 
-        with get_db() as conn:
-
-            conn.execute("""
-                INSERT OR IGNORE INTO games (
-                    game_id,
-                    session_id,
-                    strategy_version,
-                    family,
-                    player,
-                    opponent_type,
-                    opponent_name,
-                    started_at,
-                    initial_state,
-                    completed
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
-            """, (
+        db.execute("""
+            INSERT OR IGNORE INTO games (
                 game_id,
-
                 session_id,
-
+                agent_name,
                 strategy_version,
 
-                game.get(
-                    "game_family"
-                ),
+                family,
+                your_player,
 
-                game.get(
-                    "your_player"
-                ),
+                opponent_type,
+                opponent_name,
 
-                opponent.get(
-                    "type"
-                ),
+                started_at,
+                initial_state
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (
+            game_id,
 
-                opponent.get(
-                    "name"
-                ),
+            session_id,
 
-                now(),
+            agent_name,
 
-                to_json(state),
-            ))
+            strategy_version,
 
-            conn.commit()
+            game.get(
+                "game_family"
+            ),
+
+            game.get(
+                "your_player"
+            ),
+
+            opponent.get(
+                "type"
+            ),
+
+            opponent.get(
+                "name"
+            ),
+
+            now(),
+
+            jdump(state),
+        ))
+
+        db.commit()
 
 
 # ============================================================
-# CURRENT / FINAL STATE
+# GAME STATE
 # ============================================================
 
 def save_game_state(
+    db_path,
     game,
-    session_id,
-    strategy_version,
 ):
 
-    game_id = game.get("game_id")
+    game_id = game.get(
+        "game_id"
+    )
 
     if not game_id:
         return
@@ -332,35 +433,37 @@ def save_game_state(
         {},
     )
 
-    with DB_LOCK:
+    with get_db(db_path) as db:
 
-        with get_db() as conn:
+        db.execute("""
+            UPDATE games
 
-            conn.execute("""
-                UPDATE games
+            SET final_state = ?
 
-                SET final_state = ?
+            WHERE game_id = ?
+        """, (
+            jdump(state),
+            game_id,
+        ))
 
-                WHERE game_id = ?
-            """, (
-                to_json(state),
-                game_id,
-            ))
-
-            conn.commit()
+        db.commit()
 
 
 # ============================================================
-# HISTORY / ROUNDS
+# HISTORY
 # ============================================================
 
 def save_history(
+    db_path,
     game,
     session_id,
+    agent_name,
     strategy_version,
 ):
 
-    game_id = game.get("game_id")
+    game_id = game.get(
+        "game_id"
+    )
 
     if not game_id:
         return
@@ -375,69 +478,83 @@ def save_history(
         [],
     )
 
-    if not isinstance(history, list):
+    if not isinstance(
+        history,
+        list,
+    ):
         return
 
-    with DB_LOCK:
+    with get_db(db_path) as db:
 
-        with get_db() as conn:
+        for event in history:
 
-            for event in history:
+            if not isinstance(
+                event,
+                dict,
+            ):
+                continue
 
-                if not isinstance(event, dict):
-                    continue
+            round_number = event.get(
+                "round"
+            )
 
-                round_number = event.get(
-                    "round"
-                )
+            if round_number is None:
+                continue
 
-                if round_number is None:
-                    continue
-
-                conn.execute("""
-                    INSERT OR REPLACE INTO rounds (
-                        game_id,
-                        session_id,
-                        strategy_version,
-                        family,
-                        round,
-                        event_json,
-                        created_at
-                    )
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
-                """, (
+            db.execute("""
+                INSERT OR REPLACE INTO rounds (
                     game_id,
-
                     session_id,
 
+                    agent_name,
                     strategy_version,
 
-                    game.get(
-                        "game_family"
-                    ),
+                    family,
+                    round,
 
-                    round_number,
+                    event_json,
+                    created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """, (
+                game_id,
 
-                    to_json(event),
+                session_id,
 
-                    now(),
-                ))
+                agent_name,
 
-            conn.commit()
+                strategy_version,
+
+                game.get(
+                    "game_family"
+                ),
+
+                round_number,
+
+                jdump(event),
+
+                now(),
+            ))
+
+        db.commit()
 
 
 # ============================================================
-# SAVE AGENT MOVE
+# MOVE
 # ============================================================
 
 def save_move(
+    db_path,
     game,
     action,
     session_id,
+    agent_name,
     strategy_version,
 ):
 
-    game_id = game.get("game_id")
+    game_id = game.get(
+        "game_id"
+    )
 
     if not game_id:
         return
@@ -452,97 +569,174 @@ def save_move(
         {},
     )
 
-    with DB_LOCK:
+    with get_db(db_path) as db:
 
-        with get_db() as conn:
-
-            conn.execute("""
-                INSERT INTO moves (
-                    game_id,
-                    session_id,
-                    strategy_version,
-                    family,
-                    phase,
-                    round,
-                    current_player,
-                    valid_actions,
-                    state_json,
-                    action_json,
-                    created_at
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """, (
+        db.execute("""
+            INSERT INTO moves (
                 game_id,
-
                 session_id,
 
+                agent_name,
                 strategy_version,
 
-                game.get(
-                    "game_family"
-                ),
+                family,
+                phase,
+                round,
 
-                game.get(
-                    "phase"
-                ),
+                current_player,
 
-                state.get(
-                    "round"
-                ),
+                valid_actions,
+                state_json,
+                action_json,
 
-                state.get(
-                    "current_player"
-                ),
+                created_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (
+            game_id,
 
-                to_json(
-                    valid_actions
-                ),
+            session_id,
 
-                to_json(
-                    state
-                ),
+            agent_name,
 
-                to_json(
-                    action
-                ),
+            strategy_version,
 
-                now(),
-            ))
+            game.get(
+                "game_family"
+            ),
 
-            conn.commit()
+            game.get(
+                "phase"
+            ),
+
+            state.get(
+                "round"
+            ),
+
+            state.get(
+                "current_player"
+            ),
+
+            jdump(
+                valid_actions
+            ),
+
+            jdump(
+                state
+            ),
+
+            jdump(
+                action
+            ),
+
+            now(),
+        ))
+
+        db.commit()
 
 
 # ============================================================
-# DATABASE INFORMATION
+# GAME COMPLETION
 # ============================================================
 
-def database_path():
+def mark_game_complete(
+    db_path,
+    game,
+):
 
-    return str(
-        DB_PATH.absolute()
+    game_id = game.get(
+        "game_id"
     )
 
+    if not game_id:
+        return
 
-def database_stats():
+    state = game.get(
+        "game_state",
+        {},
+    )
 
-    init_database()
+    # The SDK game dict normally does not expose
+    # the final result directly to strategy().
+    #
+    # Therefore we preserve the complete final
+    # visible state and mark completion when
+    # the state itself reports completed.
 
-    with get_db() as conn:
+    completed = (
+        state.get("phase")
+        == "completed"
+    )
 
-        sessions = conn.execute(
+    if not completed:
+        return
+
+    result = state.get(
+        "result"
+    )
+
+    with get_db(db_path) as db:
+
+        db.execute("""
+            UPDATE games
+            SET
+                completed = 1,
+                completed_at = ?,
+                final_result = ?,
+                final_outcome = ?
+            WHERE game_id = ?
+        """, (
+            now(),
+
+            jdump(result)
+            if result is not None
+            else None,
+
+            result.get("outcome")
+            if isinstance(
+                result,
+                dict,
+            )
+            else None,
+
+            game_id,
+        ))
+
+        db.commit()
+
+
+# ============================================================
+# DATABASE STATS
+# ============================================================
+
+def database_stats(
+    db_path
+):
+
+    init_database(
+        db_path
+    )
+
+    with get_db(db_path) as db:
+
+        sessions = db.execute(
             "SELECT COUNT(*) FROM sessions"
         ).fetchone()[0]
 
-        games = conn.execute(
+        games = db.execute(
             "SELECT COUNT(*) FROM games"
         ).fetchone()[0]
 
-        rounds = conn.execute(
+        rounds = db.execute(
             "SELECT COUNT(*) FROM rounds"
         ).fetchone()[0]
 
-        moves = conn.execute(
+        moves = db.execute(
             "SELECT COUNT(*) FROM moves"
+        ).fetchone()[0]
+
+        ratings = db.execute(
+            "SELECT COUNT(*) FROM rating_history"
         ).fetchone()[0]
 
     return {
@@ -550,4 +744,5 @@ def database_stats():
         "games": games,
         "rounds": rounds,
         "moves": moves,
+        "rating_snapshots": ratings,
     }
