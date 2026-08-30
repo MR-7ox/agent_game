@@ -2,11 +2,38 @@ import logging
 import os
 import threading
 import json
+import joblib
+import pandas as pd
+import numpy as np
+
 from pathlib import Path
 
 from dotenv import load_dotenv
 
 load_dotenv()
+
+
+# ============================================================
+# ML MODEL
+# ============================================================
+from pathlib import Path
+import joblib
+
+PROJECT_ROOT = Path(
+    "/home/Deva/backup/deva/projects/agent/glee_compition/GLEE_competition"
+)
+
+bargaining_model = joblib.load(
+    PROJECT_ROOT / "bargaining_model.joblib"
+)
+
+bargaining_features = joblib.load(
+    PROJECT_ROOT / "bargaining_features.joblib"
+)
+
+# ============================================================
+# GLEE SDK
+# ============================================================
 
 from glee_sdk import GleeClient
 
@@ -14,15 +41,12 @@ from database import (
     init_database,
     create_session,
     finish_session,
-
     save_game_start,
     save_game_state,
     save_history,
     save_move,
-
     save_rating_snapshot,
     mark_game_complete,
-
     database_stats,
 )
 
@@ -31,18 +55,19 @@ from database import (
 # GLOBAL CONFIG
 # ============================================================
 
-STRATEGY_VERSION = "v2"
+STRATEGY_VERSION = "v2_ml"
 
-# Games running simultaneously PER AGENT.
+# Games running simultaneously PER AGENT
 CONCURRENCY = 12
 
-# Completed games PER AGENT.
-MAX_GAMES = 1000
+# FIRST TRIAL: only 10 games
+MAX_GAMES = 10
 
 
 # ============================================================
-# FOUR AGENTS
+# AGENTS
 # ============================================================
+
 AGENTS = [
     {
         "name": "Romanoff",
@@ -75,6 +100,7 @@ AGENTS = [
     },
 ]
 
+
 # ============================================================
 # LOGGING
 # ============================================================
@@ -89,9 +115,7 @@ logging.basicConfig(
     ),
 )
 
-logger = logging.getLogger(
-    "GLEE-MULTI"
-)
+logger = logging.getLogger("GLEE-MULTI")
 
 
 # ============================================================
@@ -103,7 +127,6 @@ def clamp(
     minimum,
     maximum,
 ):
-
     return max(
         minimum,
         min(
@@ -127,6 +150,259 @@ def history(state):
         return value
 
     return []
+
+
+# ============================================================
+# ML BARGAINING DECISION
+# ============================================================
+
+def model_bargaining_decision(state):
+
+    current_player = state.get(
+        "current_player"
+    )
+
+    offer = state.get(
+        "last_offer"
+    )
+
+    # --------------------------------------------------------
+    # No offer
+    # --------------------------------------------------------
+
+    if not offer:
+        return "reject"
+
+    money = state.get(
+        "money_to_divide",
+        0
+    )
+
+    round_number = state.get(
+        "round",
+        1
+    )
+
+    max_rounds = state.get(
+        "max_rounds"
+    )
+
+    # --------------------------------------------------------
+    # Derived feature
+    # --------------------------------------------------------
+
+    if max_rounds is not None:
+
+        rounds_remaining = (
+            max_rounds
+            - round_number
+        )
+
+    else:
+
+        rounds_remaining = 0
+
+    # --------------------------------------------------------
+    # Offer values
+    # --------------------------------------------------------
+
+    player_1_gain = offer.get(
+        "player_1_gain",
+        np.nan
+    )
+
+    player_2_gain = offer.get(
+        "player_2_gain",
+        np.nan
+    )
+
+    # --------------------------------------------------------
+    # Determine our gain
+    # --------------------------------------------------------
+
+    if current_player == "player_1":
+
+        my_offer = player_1_gain
+
+    else:
+
+        my_offer = player_2_gain
+
+    # --------------------------------------------------------
+    # Offer fraction
+    # --------------------------------------------------------
+
+    if money:
+
+        my_offer_fraction = (
+            my_offer / money
+        )
+
+    else:
+
+        my_offer_fraction = 0
+
+    # --------------------------------------------------------
+    # Build feature row
+    # --------------------------------------------------------
+
+    row = {
+
+        "round":
+            round_number,
+
+        "horizon_known":
+            state.get(
+                "horizon_known"
+            ),
+
+        "current_player":
+            current_player,
+
+        "proposer":
+            state.get(
+                "proposer"
+            ),
+
+        "money_to_divide":
+            money,
+
+        "delta_1":
+            state.get(
+                "delta_1"
+            ),
+
+        "delta_2":
+            state.get(
+                "delta_2"
+            ),
+
+        "complete_information":
+            state.get(
+                "complete_information"
+            ),
+
+        "messages_allowed":
+            state.get(
+                "messages_allowed"
+            ),
+
+        "max_rounds":
+            max_rounds,
+
+        "last_offer.player_1_gain":
+            player_1_gain,
+
+        "last_offer.player_2_gain":
+            player_2_gain,
+
+        "last_offer.proposer":
+            offer.get(
+                "proposer"
+            ),
+
+        "last_offer.round":
+            offer.get(
+                "round"
+            ),
+
+        "rounds_remaining":
+            rounds_remaining,
+
+        "my_offer":
+            my_offer,
+
+        "my_offer_fraction":
+            my_offer_fraction,
+    }
+
+    df = pd.DataFrame(
+        [row]
+    )
+
+    # --------------------------------------------------------
+    # One-hot encoding
+    # --------------------------------------------------------
+
+    categorical_cols = [
+        "current_player",
+        "proposer",
+        "last_offer.proposer",
+    ]
+
+    df = pd.get_dummies(
+        df,
+        columns=categorical_cols,
+        dtype=int,
+    )
+
+    # --------------------------------------------------------
+    # Boolean → integer
+    # --------------------------------------------------------
+
+    bool_cols = [
+        "horizon_known",
+        "complete_information",
+        "messages_allowed",
+    ]
+
+    for col in bool_cols:
+
+        if col in df.columns:
+
+            df[col] = (
+                df[col]
+                .astype(int)
+            )
+
+    # --------------------------------------------------------
+    # Fill missing numerical values
+    # --------------------------------------------------------
+
+    numeric_cols = (
+        df.select_dtypes(
+            include=["number"]
+        ).columns
+    )
+
+    df[numeric_cols] = (
+        df[numeric_cols]
+        .fillna(0)
+    )
+
+    # --------------------------------------------------------
+    # EXACT feature order used during training
+    # --------------------------------------------------------
+
+    df = df.reindex(
+        columns=bargaining_features,
+        fill_value=0,
+    )
+
+    # --------------------------------------------------------
+    # MODEL PREDICTION
+    # --------------------------------------------------------
+
+    prediction = (
+        bargaining_model
+        .predict(df)[0]
+    )
+
+    logger.info(
+        "ML BARGAINING | "
+        "round=%s | "
+        "player=%s | "
+        "my_offer=%s | "
+        "fraction=%.3f | "
+        "prediction=%s",
+        round_number,
+        current_player,
+        my_offer,
+        my_offer_fraction,
+        prediction,
+    )
+
+    return prediction
 
 
 # ============================================================
@@ -157,14 +433,16 @@ def bargaining_strategy(
         "current_player"
     )
 
-    # --------------------------------------------------------
+
+    # ========================================================
     # OFFER
-    # --------------------------------------------------------
+    # ========================================================
 
     if action_type == "offer":
 
-        # Start slightly aggressive,
-        # then concede as the game progresses.
+        # ----------------------------------------------------
+        # Existing offer strategy
+        # ----------------------------------------------------
 
         keep = 0.55
 
@@ -182,7 +460,8 @@ def bargaining_strategy(
         )
 
         keep -= (
-            previous_offers * 0.015
+            previous_offers
+            * 0.015
         )
 
         if max_rounds is not None:
@@ -193,9 +472,11 @@ def bargaining_strategy(
             )
 
             if remaining <= 1:
+
                 keep -= 0.08
 
             elif remaining <= 2:
+
                 keep -= 0.04
 
         keep = clamp(
@@ -204,7 +485,9 @@ def bargaining_strategy(
             0.60,
         )
 
-        mine = money * keep
+        mine = (
+            money * keep
+        )
 
         theirs = (
             money - mine
@@ -224,50 +507,23 @@ def bargaining_strategy(
             "message": "Fair split?",
         }
 
-    # --------------------------------------------------------
-    # DECISION
-    # --------------------------------------------------------
+
+    # ========================================================
+    # DECISION — ML MODEL
+    # ========================================================
 
     if action_type == "decision":
 
-        offer = state.get(
-            "last_offer"
+        decision = (
+            model_bargaining_decision(
+                state
+            )
         )
-
-        if not offer:
-
-            return {
-                "decision": "reject"
-            }
-
-        my_gain = offer[
-            f"{current_player}_gain"
-        ]
-
-        threshold = (
-            money * 0.40
-        )
-
-        # Become more willing to
-        # accept near the deadline.
-
-        if (
-            max_rounds is not None
-            and round_number
-            >= max_rounds
-        ):
-
-            threshold *= 0.85
-
-        if my_gain >= threshold:
-
-            return {
-                "decision": "accept"
-            }
 
         return {
-            "decision": "reject"
+            "decision": decision
         }
+
 
     return {}
 
@@ -304,6 +560,7 @@ def negotiation_strategy(
         "max_rounds"
     )
 
+
     # --------------------------------------------------------
     # OFFER
     # --------------------------------------------------------
@@ -312,14 +569,10 @@ def negotiation_strategy(
 
         if role == "seller":
 
-            # Seller starts above value
-            # and gradually concedes.
-
             multiplier = (
                 1.20
                 - 0.06
-                *
-                max(
+                * max(
                     0,
                     round_number - 1,
                 )
@@ -337,14 +590,10 @@ def negotiation_strategy(
 
         else:
 
-            # Buyer starts below value
-            # and gradually raises offer.
-
             multiplier = (
                 0.80
                 + 0.06
-                *
-                max(
+                * max(
                     0,
                     round_number - 1,
                 )
@@ -365,6 +614,7 @@ def negotiation_strategy(
             "message": "Fair offer",
         }
 
+
     # --------------------------------------------------------
     # DECISION
     # --------------------------------------------------------
@@ -384,6 +634,7 @@ def negotiation_strategy(
         price = offer[
             "price"
         ]
+
 
         # ----------------------------------------------------
         # BUYER
@@ -409,10 +660,6 @@ def negotiation_strategy(
                         "WalkAway"
                 }
 
-            # IMPORTANT:
-            # Use valid_actions to determine
-            # whether a counteroffer is legal.
-
             fields = actions.get(
                 "fields",
                 {},
@@ -422,8 +669,7 @@ def negotiation_strategy(
 
                 counter = (
                     price
-                    +
-                    my_value
+                    + my_value
                 ) / 2
 
                 counter = min(
@@ -443,6 +689,7 @@ def negotiation_strategy(
                 "decision":
                     "WalkAway"
             }
+
 
         # ----------------------------------------------------
         # SELLER
@@ -475,8 +722,7 @@ def negotiation_strategy(
 
             counter = (
                 price
-                +
-                my_value
+                + my_value
             ) / 2
 
             counter = max(
@@ -497,6 +743,7 @@ def negotiation_strategy(
                 "WalkAway"
         }
 
+
     return {}
 
 
@@ -510,6 +757,7 @@ def persuasion_strategy(
 ):
 
     action_type = actions["type"]
+
 
     # --------------------------------------------------------
     # SELLER TEXT
@@ -535,6 +783,7 @@ def persuasion_strategy(
                 "the quality looks weak."
         }
 
+
     # --------------------------------------------------------
     # SELLER BINARY
     # --------------------------------------------------------
@@ -551,6 +800,7 @@ def persuasion_strategy(
                 if quality == "high"
                 else "no"
         }
+
 
     # --------------------------------------------------------
     # BUYER
@@ -574,15 +824,13 @@ def persuasion_strategy(
             (1 - p) * u
         )
 
-        # Buy only when expected
-        # value beats price.
-
         return {
             "decision":
                 "yes"
                 if expected_value > price
                 else "no"
         }
+
 
     return {}
 
@@ -607,12 +855,14 @@ def calculate_action(
         "game_state"
     ]
 
+
     if family == "bargaining":
 
         return bargaining_strategy(
             actions,
             state,
         )
+
 
     if family == "negotiation":
 
@@ -621,12 +871,14 @@ def calculate_action(
             state,
         )
 
+
     if family == "persuasion":
 
         return persuasion_strategy(
             actions,
             state,
         )
+
 
     raise ValueError(
         f"Unknown game family: {family}"
@@ -657,6 +909,7 @@ def make_strategy(
             STRATEGY_VERSION,
         )
 
+
         # ----------------------------------------------------
         # DATABASE: STATE
         # ----------------------------------------------------
@@ -665,6 +918,7 @@ def make_strategy(
             db_path,
             game,
         )
+
 
         # ----------------------------------------------------
         # DATABASE: COMPLETE HISTORY
@@ -678,6 +932,7 @@ def make_strategy(
             STRATEGY_VERSION,
         )
 
+
         # ----------------------------------------------------
         # CALCULATE MOVE
         # ----------------------------------------------------
@@ -685,6 +940,7 @@ def make_strategy(
         action = calculate_action(
             game
         )
+
 
         # ----------------------------------------------------
         # DATABASE: OUR MOVE
@@ -699,6 +955,7 @@ def make_strategy(
             STRATEGY_VERSION,
         )
 
+
         # ----------------------------------------------------
         # DATABASE: COMPLETION
         # ----------------------------------------------------
@@ -707,6 +964,7 @@ def make_strategy(
             db_path,
             game,
         )
+
 
         logger.info(
             "%s | %s | round=%s | action=%s",
@@ -724,6 +982,7 @@ def make_strategy(
         )
 
         return action
+
 
     return strategy
 
@@ -762,11 +1021,13 @@ def run_agent(
 
         return
 
+
     db_path = (
         Path("data")
         /
         db_file
     )
+
 
     # --------------------------------------------------------
     # DATABASE
@@ -775,6 +1036,7 @@ def run_agent(
     init_database(
         db_path
     )
+
 
     # --------------------------------------------------------
     # CLIENT
@@ -797,6 +1059,7 @@ def run_agent(
             api_key=api_key,
         )
 
+
     # --------------------------------------------------------
     # RATING BEFORE
     # --------------------------------------------------------
@@ -817,25 +1080,22 @@ def run_agent(
 
         rating_before = {}
 
+
     # --------------------------------------------------------
     # SESSION
     # --------------------------------------------------------
 
     session_id = create_session(
         db_path,
-
         name,
-
         STRATEGY_VERSION,
-
         MAX_GAMES,
-
         CONCURRENCY,
-
         rating_before,
     )
 
-    # Store initial rating.
+
+    # Store initial rating
 
     save_rating_snapshot(
         db_path,
@@ -844,12 +1104,14 @@ def run_agent(
         rating_before,
     )
 
+
     logger.info(
         "%s STARTING | API=%s | DB=%s",
         name,
         api_env,
         db_path,
     )
+
 
     logger.info(
         "%s BEFORE STATS: %s",
@@ -859,6 +1121,7 @@ def run_agent(
             default=str,
         ),
     )
+
 
     # --------------------------------------------------------
     # STRATEGY
@@ -870,6 +1133,7 @@ def run_agent(
         session_id,
     )
 
+
     # --------------------------------------------------------
     # RUN
     # --------------------------------------------------------
@@ -878,9 +1142,7 @@ def run_agent(
 
         client.run(
             strategy,
-
             concurrency=CONCURRENCY,
-
             max_games=MAX_GAMES,
         )
 
@@ -891,6 +1153,7 @@ def run_agent(
             name,
             exc,
         )
+
 
     finally:
 
@@ -914,6 +1177,7 @@ def run_agent(
 
             rating_after = {}
 
+
         save_rating_snapshot(
             db_path,
             session_id,
@@ -921,11 +1185,13 @@ def run_agent(
             rating_after,
         )
 
+
         finish_session(
             db_path,
             session_id,
             rating_after,
         )
+
 
         logger.info(
             "%s AFTER STATS: %s",
@@ -936,6 +1202,7 @@ def run_agent(
             ),
         )
 
+
         logger.info(
             "%s DATABASE: %s",
             name,
@@ -944,6 +1211,7 @@ def run_agent(
             ),
         )
 
+
         logger.info(
             "%s FINISHED",
             name,
@@ -951,7 +1219,7 @@ def run_agent(
 
 
 # ============================================================
-# RUN ALL FOUR
+# RUN ALL AGENTS
 # ============================================================
 
 def main():
@@ -972,20 +1240,26 @@ def main():
             thread
         )
 
+
     for thread in threads:
 
         thread.join()
 
+
     print()
+
     print(
         "=========================================="
     )
+
     print(
-        "ALL FOUR AGENTS FINISHED"
+        "ALL AGENTS FINISHED"
     )
+
     print(
         "=========================================="
     )
+
 
     for agent in AGENTS:
 
@@ -1002,6 +1276,10 @@ def main():
             ),
         )
 
+
+# ============================================================
+# ENTRY POINT
+# ============================================================
 
 if __name__ == "__main__":
 

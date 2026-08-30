@@ -1,0 +1,22 @@
+{
+  "version": "v1_data_driven",
+  "timestamp": "20260830_164958",
+  "models_dir": "/home/Deva/backup/deva/projects/agent/glee_compition/GLEE_competition/sdk/models/v1_data_driven_20260830_164958",
+  "results": {
+    "bargaining": {
+      "status": "success",
+      "model_path": "/home/Deva/backup/deva/projects/agent/glee_compition/GLEE_competition/sdk/models/v1_data_driven_20260830_164958/bargaining_model.joblib",
+      "features_path": "/home/Deva/backup/deva/projects/agent/glee_compition/GLEE_competition/sdk/models/v1_data_driven_20260830_164958/bargaining_features.joblib"
+    },
+    "negotiation": {
+      "status": "success",
+      "model_path": "/home/Deva/backup/deva/projects/agent/glee_compition/GLEE_competition/sdk/models/v1_data_driven_20260830_164958/negotiation_model.joblib",
+      "features_path": "/home/Deva/backup/deva/projects/agent/glee_compition/GLEE_competition/sdk/models/v1_data_driven_20260830_164958/negotiation_features.joblib"
+    },
+    "persuasion": {
+      "status": "success",
+      "model_path": "/home/Deva/backup/deva/projects/agent/glee_compition/GLEE_competition/sdk/models/v1_data_driven_20260830_164958/persuasion_model.joblib",
+      "features_path": "/home/Deva/backup/deva/projects/agent/glee_compition/GLEE_competition/sdk/models/v1_data_driven_20260830_164958/persuasion_features.joblib"
+    }
+  }
+}
