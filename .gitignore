@@ -11,3 +11,10 @@ dist/
 # Virtualenvs
 .venv/
 venv/
+
+
+# Local databases
+sdk/examples/data/*.db
+
+# Generated analysis data
+sdk/data_analysis/pandas_data/
