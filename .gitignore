@@ -14,7 +14,8 @@ venv/
 
 
 # Local databases
-sdk/examples/data/*.db
+sdk/examples/data/
 
 # Generated analysis data
-sdk/data_analysis/pandas_data/
+sdk/data_analysis/pandas_data/*.db
+*.parquet
